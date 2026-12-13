@@ -929,8 +929,10 @@ version = "1.6.0"
 dependencies = [
  "reqwest",
  "rfd",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-notification",

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   approveRenderQueue,
   cancelRenderQueue,
@@ -47,44 +47,84 @@ export function RenderQueuePanel({ variables, previewReviewed }: RenderQueuePane
   const [jobs, setJobs] = useState<RenderQueueJob[]>([]);
   const [audit, setAudit] = useState<RenderQueueAuditEvent[]>([]);
   const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState('Проверяем доступность локального renderer…');
+  const [saving, setSaving] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState('');
+  const [cancelReceipt, setCancelReceipt] = useState<string | null>(null);
+  const [connectionError, setConnectionError] = useState('');
+  const [auditUnavailable, setAuditUnavailable] = useState(false);
+  const [checking, setChecking] = useState(true);
+  const [revision, setRevision] = useState(0);
+  const ready = capability?.ready && !connectionError && !checking;
+  const cancelledJob = jobs.find(job => job.jobId === cancelReceipt);
+  const cancelFeedback = cancelledJob && {
+    queued: 'Запрос на отмену отправлен. Ожидаем подтверждения.',
+    running: 'Запрос на отмену отправлен. Ожидаем подтверждения.',
+    cancelled: 'Операция отменена. Частичный MP4 не сохраняется.',
+    succeeded: 'Ролик уже готов. Можно сохранить MP4.',
+    failed: 'Рендер завершился с ошибкой до отмены.',
+  }[cancelledJob.state];
 
-  const refresh = useCallback(async (current?: RenderQueueCapability) => {
-    const resolved = current ?? await getRenderQueueCapability();
-    setCapability(resolved);
-    if (!resolved.ready) {
-      setFeedback('На сайте доступен предпросмотр. Реальный рендер запускается только локально.');
-      return;
-    }
-    const [nextJobs, nextAudit] = await Promise.all([listRenderQueueJobs(), listRenderQueueAudit()]);
-    setJobs(nextJobs);
-    setAudit(nextAudit);
-    setFeedback('Локальная очередь готова. Публикация не запускается.');
-  }, []);
+  function retry() {
+    setChecking(true);
+    setRevision(value => value + 1);
+  }
 
   useEffect(() => {
+    // Cancel the current read before a mutation. Only reads may be retried.
+    if (busy) return;
     let active = true;
     let timer: number | undefined;
-    void getRenderQueueCapability()
-      .then(async (resolved) => {
+    let controller: AbortController | undefined;
+    let resolved: RenderQueueCapability | undefined;
+    async function poll() {
+      const request = new AbortController();
+      controller = request;
+      const timeout = window.setTimeout(() => request.abort(), 10000);
+      let delay = 1800;
+      try {
+        resolved ??= await getRenderQueueCapability(request.signal);
         if (!active) return;
-        await refresh(resolved);
-        if (resolved.ready) {
-          timer = window.setInterval(() => {
-            if (active) void refresh(resolved).catch(() => setFeedback('Связь с локальной очередью потеряна.'));
-          }, 1800);
+        if (!resolved.ready) {
+          setCapability(resolved);
+          setJobs([]);
+          setAudit([]);
+          setConnectionError('');
+          return;
         }
-      })
-      .catch(() => { if (active) setFeedback('Не удалось проверить локальную очередь.'); });
+        const nextJobs = await listRenderQueueJobs(request.signal);
+        if (!active) return;
+        setCapability(resolved);
+        setJobs(nextJobs);
+        setConnectionError('');
+        setChecking(false);
+        const nextAudit = await listRenderQueueAudit(request.signal).catch(() => null);
+        if (!active) return;
+        setAuditUnavailable(nextAudit === null);
+        setAudit(nextAudit ?? []);
+      } catch {
+        if (!active) return;
+        resolved = undefined;
+        setConnectionError('Нет связи с очередью. Повторим проверку автоматически.');
+        delay = 5000;
+      } finally {
+        window.clearTimeout(timeout);
+        if (active) setChecking(false);
+      }
+      if (active) timer = window.setTimeout(poll, delay);
+    }
+    void poll();
     return () => {
       active = false;
-      if (timer) window.clearInterval(timer);
+      controller?.abort();
+      if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [refresh]);
+  }, [busy, revision]);
 
   async function enqueue() {
-    if (!variables || !previewReviewed) return;
+    if (!ready || busy || queueFull || !variables || !previewReviewed) return;
     setBusy(true);
+    setCancelReceipt(null);
+    setFeedback('');
     try {
       const request: ReleaseRenderRequest = {
         schemaVersion: 'eclipse.release-render-request.v1',
@@ -94,33 +134,42 @@ export function RenderQueuePanel({ variables, previewReviewed }: RenderQueuePane
       const approval = await approveRenderQueue(request);
       await submitRenderQueue(request, approval.approvalToken);
       setFeedback('Ролик добавлен в локальную очередь.');
-      await refresh(capability ?? undefined);
     } catch (caught) {
       setFeedback(caught instanceof Error ? caught.message : 'Не удалось добавить рендер.');
     } finally {
+      retry();
       setBusy(false);
     }
   }
 
   async function cancel(jobId: string) {
+    if (!ready || busy) return;
     setBusy(true);
+    setCancelReceipt(null);
+    setFeedback('');
     try {
-      await cancelRenderQueue(jobId);
-      setFeedback('Операция отменена. Частичный MP4 не сохраняется.');
-      await refresh(capability ?? undefined);
+      const result = await cancelRenderQueue(jobId);
+      setJobs(current => current.map(job => job.jobId === jobId ? result : job));
+      setCancelReceipt(result.jobId);
     } catch (caught) {
       setFeedback(caught instanceof Error ? caught.message : 'Не удалось отменить операцию.');
     } finally {
+      retry();
       setBusy(false);
     }
   }
 
   async function download(job: RenderQueueJob) {
+    if (saving || !ready) return;
+    setCancelReceipt(null);
+    setFeedback('');
+    setSaving(job.jobId);
     try {
-      await downloadRenderQueueResult(job);
-      setFeedback('Проверенный MP4 сохранён через браузер.');
+      setFeedback(await downloadRenderQueueResult(job));
     } catch (caught) {
       setFeedback(caught instanceof Error ? caught.message : 'Не удалось сохранить MP4.');
+    } finally {
+      setSaving(null);
     }
   }
 
@@ -136,8 +185,8 @@ export function RenderQueuePanel({ variables, previewReviewed }: RenderQueuePane
           <h3 id="render-queue-title">Собрать проверенный MP4</h3>
           <p>Один рендер выполняется, ещё два могут ждать. Любую активную операцию можно отменить.</p>
         </div>
-        <span className={capability?.ready ? 'render-queue__mode is-ready' : 'render-queue__mode'}>
-          {capability?.ready ? 'Локально готово' : 'Только предпросмотр'}
+        <span className={ready ? 'render-queue__mode is-ready' : 'render-queue__mode'}>
+          {checking ? 'Проверяем…' : connectionError ? 'Нет связи' : ready ? 'Локально готово' : 'Только предпросмотр'}
         </span>
       </header>
 
@@ -152,15 +201,18 @@ export function RenderQueuePanel({ variables, previewReviewed }: RenderQueuePane
           <button
             className="render-queue__enqueue"
             type="button"
-            disabled={!variables || !previewReviewed || queueFull || busy}
+            disabled={!ready || !variables || !previewReviewed || queueFull || busy}
             onClick={enqueue}
           >
             {busy ? 'Подождите…' : queueFull ? 'Очередь заполнена' : 'Добавить в очередь'}
           </button>
           {!previewReviewed && <p className="render-queue__hint">Сначала отметьте, что просмотрели макет пяти сцен.</p>}
+          {jobs.some(job => job.state === 'succeeded') && (
+            <p className="render-queue__hint">Сохраните готовый MP4 отдельно. Через час очередь может удалить временный файл.</p>
+          )}
 
           <div className="render-queue__jobs" aria-label="Задачи рендера">
-            {jobs.length === 0 && <div className="render-queue__empty" role="status">Задач пока нет. Проверенный бриф можно отправить одной кнопкой.</div>}
+            {ready && jobs.length === 0 && <div className="render-queue__empty" role="status">Задач пока нет. Проверенный бриф можно отправить одной кнопкой.</div>}
             {jobs.map((job) => (
               <article key={job.jobId} className={`render-job is-${job.state}`}>
                 <div className="render-job__state"><span aria-hidden="true" /><strong>{STATE_LABELS[job.state]}</strong><small>{job.format}</small></div>
@@ -169,8 +221,14 @@ export function RenderQueuePanel({ variables, previewReviewed }: RenderQueuePane
                   <span>{job.result ? `${job.result.filename} · ${sizeLabel(job.result.sizeBytes)}` : `Операция ${job.jobId.slice(0, 8)}`}</span>
                 </div>
                 <div className="render-job__actions">
-                  {(job.state === 'queued' || job.state === 'running') && <button type="button" disabled={busy} onClick={() => cancel(job.jobId)}>Отменить</button>}
-                  {job.state === 'succeeded' && <button type="button" onClick={() => download(job)}>Скачать MP4</button>}
+                  {(job.state === 'queued' || job.state === 'running') && (
+                    <button type="button" disabled={busy || !ready || cancelReceipt === job.jobId} onClick={() => cancel(job.jobId)}>
+                      {cancelReceipt === job.jobId ? 'Отменяем…' : 'Отменить'}
+                    </button>
+                  )}
+                  {job.state === 'succeeded' && <button type="button" disabled={!ready || saving !== null} onClick={() => download(job)}>
+                    {saving === job.jobId ? 'Сохранение…' : 'Сохранить MP4'}
+                  </button>}
                 </div>
               </article>
             ))}
@@ -178,6 +236,7 @@ export function RenderQueuePanel({ variables, previewReviewed }: RenderQueuePane
 
           <details className="render-queue__audit">
             <summary>Журнал операций без текста и локальных путей</summary>
+            {auditUnavailable && <p role="status">Журнал временно недоступен. Задачи обновляются отдельно.</p>}
             <ol>
               {audit.slice(0, 12).map((event, index) => (
                 <li key={`${event.timestamp}-${event.event}-${index}`}>
@@ -189,13 +248,22 @@ export function RenderQueuePanel({ variables, previewReviewed }: RenderQueuePane
             </ol>
           </details>
         </>
-      ) : (
+      ) : capability && !connectionError && !checking ? (
         <div className="render-queue__offline" role="status">
-          <strong>Рендер выключен на публичном сайте</strong>
-          <span>Откройте Eclipse Media через <code>Start-Eclipse-Media.ps1</code> — локальная очередь появится здесь автоматически.</span>
+          <strong>{capability.enabled ? 'Не удалось запустить локальный рендер' : 'Рендер выключен в этом режиме'}</strong>
+          <span>{capability.enabled ? 'Проверьте установку видеостудии и повторите проверку.' :
+            <>Откройте Eclipse Media через <code>Start-Eclipse-Media.ps1</code> для локальной сборки MP4.</>}</span>
         </div>
+      ) : null}
+      {(connectionError || capability?.ready === false) && (
+        <button type="button" className="render-queue__enqueue" onClick={retry} disabled={checking || busy}>
+          {checking ? 'Проверяем…' : 'Проверить ещё раз'}
+        </button>
       )}
-      <p className="render-queue__feedback" aria-live="polite">{feedback}</p>
+      <p className="render-queue__feedback" aria-live="polite">
+        {checking ? 'Проверяем доступность локального рендера…' : connectionError ||
+          (ready ? cancelFeedback || feedback || 'Локальная очередь готова. Публикация не запускается.' : '')}
+      </p>
     </section>
   );
 }

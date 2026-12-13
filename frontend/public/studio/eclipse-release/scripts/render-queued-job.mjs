@@ -156,6 +156,7 @@ try {
     cwd: workspace,
     env: process.env,
     stdio: 'inherit',
+    windowsHide: true,
     shell: false,
   });
   child.once('error', () => { process.exitCode = 3; });

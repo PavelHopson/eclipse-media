@@ -1,5 +1,5 @@
 interface TauriCore {
-  invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
+  invoke<T>(command: string, args?: Record<string, unknown> | ArrayBuffer): Promise<T>;
 }
 
 declare global {
@@ -44,12 +44,14 @@ export async function getDesktopRuntime(): Promise<DesktopRuntime | null> {
 export async function saveCompletedFile(
   jobId: string,
   suggestedName: string,
+  render?: { sizeBytes: number; sha256: string },
 ): Promise<NativeSaveReceipt> {
   const core = window.__TAURI__?.core;
   if (!core) throw new Error('Native save dialog is unavailable');
   return core.invoke<NativeSaveReceipt>('save_completed_file', {
     jobId,
     suggestedName,
+    ...(render ? { render } : {}),
   });
 }
 

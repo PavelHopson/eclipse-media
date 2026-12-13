@@ -1,4 +1,5 @@
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     env,
     fs::{self, OpenOptions},
@@ -13,9 +14,9 @@ use std::{
     time::Duration,
 };
 use tauri::{Manager, RunEvent};
-use tauri_plugin_updater::UpdaterExt;
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_shell::{process::CommandChild, ShellExt};
+use tauri_plugin_updater::UpdaterExt;
 use uuid::Uuid;
 
 const MAX_NATIVE_SAVE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -177,6 +178,28 @@ fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// A developer build may use this checkout's reviewed renderer. Installed builds
+// ship without the Node workspace and must stay in preview-only mode.
+#[cfg(debug_assertions)]
+fn local_render_paths() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    if env::var("ECLIPSE_MEDIA_RENDER_QUEUE_ENABLED").as_deref() != Ok("true") {
+        return None;
+    }
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()?
+        .join("public/studio/eclipse-release");
+    let node = Path::new(&env::var_os("ProgramFiles")?).join("nodejs/node.exe");
+    if !node.is_file()
+        || !workspace.join("scripts/render-queued-job.mjs").is_file()
+        || !workspace
+            .join("node_modules/hyperframes/package.json")
+            .is_file()
+    {
+        return None;
+    }
+    Some((workspace, node))
+}
+
 fn spawn_media_core(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let port = reserve_loopback_port()?;
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -197,6 +220,14 @@ fn spawn_media_core(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> 
         .env("ECLIPSE_MEDIA_RENDER_QUEUE_ENABLED", "false")
         .env("ECLIPSE_MEDIA_PARENT_PID", std::process::id().to_string())
         .env("ECLIPSE_MEDIA_DOWNLOAD_DIR", &data_dir);
+
+    #[cfg(debug_assertions)]
+    if let Some((workspace, node)) = local_render_paths() {
+        command = command
+            .env("ECLIPSE_MEDIA_RENDER_QUEUE_ENABLED", "true")
+            .env("ECLIPSE_MEDIA_RENDER_WORKSPACE", workspace)
+            .env("ECLIPSE_MEDIA_RENDER_NODE", node);
+    }
 
     for key in [
         "PATH",
@@ -244,6 +275,8 @@ fn spawn_media_core(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> 
 
 fn wait_for_core(runtime: &DesktopRuntime) -> Result<(), String> {
     let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
         .build()
         .map_err(|error| format!("Could not initialize local client: {error}"))?;
@@ -275,16 +308,69 @@ async fn desktop_runtime(state: tauri::State<'_, DesktopState>) -> Result<Deskto
     Ok(runtime)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RenderProof {
+    size_bytes: u64,
+    sha256: String,
+}
+
+impl RenderProof {
+    fn validate(&self) -> Result<(), String> {
+        if !(1..=512 * 1024 * 1024).contains(&self.size_bytes)
+            || self.sha256.len() != 64
+            || !self.sha256.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err("Не удалось проверить данные рендера".into());
+        }
+        Ok(())
+    }
+
+    fn verify(&self, mut source: impl Read) -> Result<(), String> {
+        self.validate()?;
+        let mut digest = Sha256::new();
+        let mut buf = [0; 65536];
+        let mut remaining = self.size_bytes;
+        loop {
+            let count = source
+                .read(&mut buf)
+                .map_err(|_| "Не удалось проверить копию MP4")?;
+            if count == 0 {
+                break;
+            }
+            remaining = remaining
+                .checked_sub(count as u64)
+                .ok_or("Лишние данные в MP4")?;
+            digest.update(&buf[..count]);
+        }
+        if remaining != 0 || !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(&self.sha256)
+        {
+            return Err("Копия MP4 не совпала с результатом рендера".into());
+        }
+        Ok(())
+    }
+}
+
 fn save_file(
     app: tauri::AppHandle,
     runtime: DesktopRuntime,
     job_id: String,
     suggested_name: String,
+    render: Option<RenderProof>,
 ) -> Result<NativeSaveReceipt, String> {
     if !valid_job_id(&job_id) {
         return Err("Некорректный идентификатор задачи".into());
     }
     let suggested_name = safe_suggested_name(&suggested_name).ok_or("Некорректное имя файла")?;
+    let route = if let Some(proof) = &render {
+        proof.validate()?;
+        if !suggested_name.ends_with(".mp4") {
+            return Err("Ожидается файл MP4".into());
+        }
+        format!("render-queue/jobs/{job_id}/file")
+    } else {
+        format!("file/{job_id}")
+    };
     let destination = rfd::FileDialog::new()
         .set_title("Сохранить медиафайл")
         .set_file_name(&suggested_name)
@@ -297,11 +383,13 @@ fn save_file(
     };
 
     let client = reqwest::blocking::Client::builder()
+        .no_proxy()
         .connect_timeout(Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| format!("Не удалось подготовить сохранение: {error}"))?;
     let mut response = client
-        .get(format!("{}/file/{job_id}", runtime.base_url))
+        .get(format!("{}/{route}", runtime.base_url))
         .header("X-Eclipse-Media-Session", &runtime.session_token)
         .send()
         .map_err(|error| format!("Не удалось получить готовый файл: {error}"))?;
@@ -328,11 +416,14 @@ fn save_file(
             .write(true)
             .open(&partial)
             .map_err(|error| format!("Не удалось создать временный файл: {error}"))?;
-        let mut bounded = (&mut response).take(MAX_NATIVE_SAVE_BYTES + 1);
+        let limit = render
+            .as_ref()
+            .map_or(MAX_NATIVE_SAVE_BYTES, |proof| proof.size_bytes);
+        let mut bounded = (&mut response).take(limit + 1);
         let copied = io::copy(&mut bounded, &mut output)
             .map_err(|error| format!("Ошибка записи файла: {error}"))?;
-        if copied > MAX_NATIVE_SAVE_BYTES {
-            return Err("Файл превышает desktop-лимит 16 ГБ".into());
+        if copied > limit {
+            return Err("Размер файла превышает допустимый".into());
         }
         output
             .flush()
@@ -340,6 +431,11 @@ fn save_file(
         output
             .sync_all()
             .map_err(|error| format!("Ошибка синхронизации файла: {error}"))?;
+        if let Some(proof) = &render {
+            drop(output);
+            proof
+                .verify(fs::File::open(&partial).map_err(|_| "Не удалось прочитать копию MP4")?)?;
+        }
         Ok(copied)
     })();
 
@@ -368,7 +464,6 @@ fn save_file(
         filename: Some(filename),
     })
 }
-
 
 fn valid_update_version(value: &str) -> bool {
     if value.is_empty()
@@ -460,6 +555,7 @@ async fn save_completed_file(
     state: tauri::State<'_, DesktopState>,
     job_id: String,
     suggested_name: String,
+    render: Option<RenderProof>,
 ) -> Result<NativeSaveReceipt, String> {
     let runtime = state
         .runtime
@@ -467,13 +563,24 @@ async fn save_completed_file(
         .map_err(|_| "desktop runtime lock poisoned")?
         .clone()
         .ok_or("Eclipse Media Core is not initialized")?;
-    tauri::async_runtime::spawn_blocking(move || save_file(app, runtime, job_id, suggested_name))
-        .await
-        .map_err(|error| format!("Native save task failed: {error}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        save_file(app, runtime, job_id, suggested_name, render)
+    })
+    .await
+    .map_err(|error| format!("Native save task failed: {error}"))?
+}
+
+fn init_http_provider() {
+    // The updater enables reqwest's rustls-no-provider. Core can be contacted
+    // before the updater runs, even on a purely local HTTP connection.
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    init_http_provider();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_shell::init())
@@ -511,6 +618,32 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{commit_partial, safe_suggested_name, valid_job_id, valid_update_version};
+
+    #[test]
+    fn core_client_starts_without_an_update_check() {
+        super::init_http_provider();
+        super::init_http_provider();
+        reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+    }
+
+    #[test]
+    fn verify_render_before_replacing_destination() {
+        let mut proof = super::RenderProof {
+            size_bytes: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+        };
+        assert!(proof.verify(&b"abc"[..]).is_ok());
+        for data in [b"ab".as_slice(), b"abx", b"abcd"] {
+            assert!(proof.verify(data).is_err());
+        }
+        proof.size_bytes = 0;
+        assert!(proof.validate().is_err());
+        proof.size_bytes = 512 * 1024 * 1024 + 1;
+        assert!(proof.validate().is_err());
+    }
     use std::{env, fs};
     use uuid::Uuid;
 

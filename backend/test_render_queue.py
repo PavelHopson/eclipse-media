@@ -1,3 +1,4 @@
+from hashlib import sha256
 import json
 from pathlib import Path
 import tempfile
@@ -6,7 +7,7 @@ import time
 import unittest
 
 from render_queue_contract import RenderContractError, parse_render_request
-from render_queue_runtime import RenderQueueError, RenderQueueRuntime
+from render_queue_runtime import JOB_TTL_SECONDS, RenderQueueError, RenderQueueRuntime
 
 
 def request_bytes(*, title="Сигнал релиза", format_value="16:9"):
@@ -117,6 +118,31 @@ class RenderQueueRuntimeTests(unittest.TestCase):
     def approve_and_submit(self, request):
         approval = self.runtime.approve(request)
         return self.runtime.submit(request, approval["approvalToken"])
+
+    def test_expiry_only_removes_queue_result_not_saved_copy(self):
+        self.runtime.clock = lambda: 1700000000
+        job_id = self.approve_and_submit(parse_render_request(request_bytes()))["jobId"]
+        self.runtime.release.set()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            job = self.runtime.get(job_id)
+            if job["state"] not in ("queued", "running"):
+                break
+            time.sleep(0.01)
+        self.assertEqual(job["state"], "succeeded")
+        # A late DELETE must leave the completed file and its receipt available.
+        self.assertEqual(self.runtime.cancel(job_id), job)
+        temp, filename = self.runtime.result_path(job_id)
+        self.assertEqual(filename, f"eclipse-release-landscape-{job_id[:8]}.mp4")
+        saved = self.root / filename
+        saved.write_bytes(temp.read_bytes())
+        self.assertEqual(saved.stat().st_size, job["result"]["sizeBytes"])
+        self.runtime.clock = lambda: 1700000000 + JOB_TTL_SECONDS - 1
+        self.assertEqual(len(self.runtime.list_jobs()), 1)
+        self.runtime.clock = lambda: 1700000000 + JOB_TTL_SECONDS + 1
+        self.assertEqual(self.runtime.list_jobs(), [])
+        self.assertFalse(temp.exists())
+        self.assertEqual(sha256(saved.read_bytes()).hexdigest(), job["result"]["sha256"])
 
     def test_one_running_two_waiting_and_fourth_is_rejected(self):
         request = parse_render_request(request_bytes())
