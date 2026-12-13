@@ -1,8 +1,9 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
-import { cpSync } from 'node:fs';
-import { relative, resolve, sep } from 'node:path';
+import { cpSync, writeFileSync } from 'node:fs';
+import { join, relative, resolve, sep } from 'node:path';
+import { buildWebScenes } from './web-scenes.mjs';
 import type { Plugin } from 'vite';
 
 function stripLocalRenderRuntime(): Plugin {
@@ -19,6 +20,16 @@ function stripLocalRenderRuntime(): Plugin {
       outputDirectory = resolve(config.root, config.build.outDir);
       publicDirectory = resolve(config.root, 'public');
     },
+    configureServer(server) {
+      server.middlewares.use((request, response, next) => {
+        const path = request.url?.split('?')[0];
+        const host = path === '/studio/eclipse-release/index.html';
+        if (!host && path !== '/studio/eclipse-release/web-scenes.js') return next();
+        const preview = buildWebScenes(join(publicDirectory, 'studio/eclipse-release'));
+        response.setHeader('Content-Type', host ? 'text/html; charset=utf-8' : 'text/javascript; charset=utf-8');
+        response.end(host ? preview.html : preview.script);
+      });
+    },
     closeBundle() {
       if (!productionBuild) return;
       const excluded = [
@@ -32,6 +43,11 @@ function stripLocalRenderRuntime(): Plugin {
           return !excluded.some((entry) => localPath === entry || localPath.startsWith(`${entry}${sep}`));
         },
       });
+      // The CLI uses the original host. Replace only its browser copy.
+      const studio = join(outputDirectory, 'studio/eclipse-release');
+      const preview = buildWebScenes(studio);
+      writeFileSync(join(studio, 'index.html'), preview.html);
+      writeFileSync(join(studio, 'web-scenes.js'), preview.script);
     },
   };
 }
