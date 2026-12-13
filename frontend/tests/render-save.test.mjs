@@ -6,6 +6,8 @@ import {
   listRenderQueueAudit, listRenderQueueJobs, submitRenderQueue,
 } from '../src/api/media.ts';
 
+const { AbortController, Response } = globalThis;
+
 const job = {
   state: 'succeeded', jobId: '0123456789abcdef'.repeat(2),
   result: { filename: 'eclipse-release-square-01234567.mp4', sizeBytes: 3,
