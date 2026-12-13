@@ -1,4 +1,5 @@
-import { getDesktopRuntime } from './desktopRuntime';
+import { getDesktopRuntime, isDesktopApp, saveCompletedFile } from './desktopRuntime.ts';
+import { getReceiptDisplayName } from '../services/saveReceipt.ts';
 import type { ReleaseVariables } from '../services/releaseBriefContract';
 
 const BROWSER_BASE = '/api';
@@ -336,55 +337,123 @@ export interface ReleaseRenderRequest {
   };
 }
 
-export async function getRenderQueueCapability(): Promise<RenderQueueCapability> {
-  const response = await apiFetch<{ ok: boolean; data: RenderQueueCapability }>('/render-queue/capability');
+export async function getRenderQueueCapability(signal?: AbortSignal): Promise<RenderQueueCapability> {
+  const response = await apiFetch<{ ok: boolean; data: RenderQueueCapability }>('/render-queue/capability', { signal, cache: 'no-store' });
+  if (response?.ok !== true || typeof response.data?.ready !== 'boolean'
+    || typeof response.data.enabled !== 'boolean'
+    || (response.data.ready && (!response.data.enabled || response.data.mode !== 'local-queue'))
+    || (!response.data.ready && response.data.mode !== 'preview-only')) {
+    throw new Error('Не удалось подтвердить режим рендера.');
+  }
   return response.data;
 }
 
-export async function listRenderQueueJobs(): Promise<RenderQueueJob[]> {
-  const response = await apiFetch<{ ok: boolean; data: RenderQueueJob[] }>('/render-queue/jobs');
+function validQueueJob(job: RenderQueueJob): boolean {
+  if (typeof job?.jobId !== 'string' || !/^[a-f0-9]{32}$/.test(job.jobId)
+    || !['16:9', '9:16', '1:1'].includes(job.format)) return false;
+  if (job.state === 'succeeded') {
+    return job.phase === 'complete' && typeof job.result?.filename === 'string'
+      && Number.isSafeInteger(job.result.sizeBytes) && job.result.sizeBytes > 0
+      && typeof job.result.sha256 === 'string' && /^[a-f0-9]{64}$/.test(job.result.sha256);
+  }
+  if (job.result != null) return false;
+  if (job.state === 'queued') return job.phase === 'waiting';
+  if (job.state === 'running') return ['validating', 'rendering', 'verifying'].includes(job.phase);
+  return (job.state === 'cancelled' || job.state === 'failed') && job.phase === job.state;
+}
+
+export async function listRenderQueueJobs(signal?: AbortSignal): Promise<RenderQueueJob[]> {
+  const response = await apiFetch<{ ok: boolean; data: RenderQueueJob[] }>('/render-queue/jobs', { signal, cache: 'no-store' });
+  if (response?.ok !== true || !Array.isArray(response.data) || !response.data.every(validQueueJob)) {
+    throw new Error('Не удалось проверить список задач.');
+  }
   return response.data;
 }
 
-export async function listRenderQueueAudit(): Promise<RenderQueueAuditEvent[]> {
-  const response = await apiFetch<{ ok: boolean; data: RenderQueueAuditEvent[] }>('/render-queue/audit');
+export async function listRenderQueueAudit(signal?: AbortSignal): Promise<RenderQueueAuditEvent[]> {
+  const response = await apiFetch<{ ok: boolean; data: RenderQueueAuditEvent[] }>('/render-queue/audit', { signal, cache: 'no-store' });
+  if (response?.ok !== true || !Array.isArray(response.data) || !response.data.every(event =>
+    typeof event?.event === 'string' && Number.isFinite(event.timestamp)
+    && (event.jobId == null || typeof event.jobId === 'string'))) throw new Error('Журнал недоступен.');
   return response.data;
+}
+
+// A lost response can mean the job is already running. Never replay a write.
+async function queueWrite<T>(path: string, options: RequestInit): Promise<{ ok: boolean; data: T }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    return await apiFetch(path, { ...options, signal: controller.signal });
+  } catch (error) {
+    if (controller.signal.aborted || error instanceof TypeError) {
+      throw new Error('Ответ не получен. Проверьте очередь перед повтором.', { cause: error });
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function approveRenderQueue(request: ReleaseRenderRequest): Promise<{ approvalToken: string; expiresInSeconds: number }> {
-  const response = await apiFetch<{ ok: boolean; data: { approvalToken: string; expiresInSeconds: number } }>(
+  const response = await queueWrite<{ approvalToken: string; expiresInSeconds: number }>(
     '/render-queue/approvals',
     { method: 'POST', body: JSON.stringify(request) },
   );
+  if (response?.ok !== true || typeof response.data?.approvalToken !== 'string' || !response.data.approvalToken.trim()) {
+    throw new Error('Не удалось подтвердить разрешение на рендер.');
+  }
   return response.data;
 }
 
 export async function submitRenderQueue(request: ReleaseRenderRequest, approvalToken: string): Promise<RenderQueueJob> {
-  const response = await apiFetch<{ ok: boolean; data: RenderQueueJob }>('/render-queue/jobs', {
+  const response = await queueWrite<RenderQueueJob>('/render-queue/jobs', {
     method: 'POST',
     headers: { 'X-Eclipse-Render-Approval': approvalToken },
     body: JSON.stringify(request),
   });
+  if (response?.ok !== true || !validQueueJob(response.data)) {
+    throw new Error('Добавление не подтверждено. Проверьте очередь перед повтором.');
+  }
   return response.data;
 }
 
 export async function cancelRenderQueue(jobId: string): Promise<RenderQueueJob> {
-  const response = await apiFetch<{ ok: boolean; data: RenderQueueJob }>(
+  const response = await queueWrite<RenderQueueJob>(
     `/render-queue/jobs/${encodeURIComponent(jobId)}`,
     { method: 'DELETE' },
   );
+  if (response?.ok !== true || !validQueueJob(response.data) || response.data.jobId !== jobId) {
+    throw new Error('Отмена не подтверждена. Проверьте состояние задачи.');
+  }
   return response.data;
 }
 
-export async function downloadRenderQueueResult(job: RenderQueueJob): Promise<void> {
-  if (!job.result) throw new Error('Результат ещё не готов');
+export async function downloadRenderQueueResult(job: RenderQueueJob): Promise<string> {
+  if (job.state !== 'succeeded' || !job.result) throw new Error('Результат ещё не готов');
+  const { filename, sizeBytes, sha256 } = job.result;
+  if (!/^[0-9a-f]{32}$/.test(job.jobId) || !/^[0-9a-f]{64}$/.test(sha256)
+      || !Number.isSafeInteger(sizeBytes) || sizeBytes < 1 || sizeBytes > 512 * 1024 * 1024
+      || !/^eclipse-release-(landscape|vertical|square)-[0-9a-f]{8}\.mp4$/.test(filename)
+      || !filename.endsWith('-' + job.jobId.slice(0, 8) + '.mp4')) {
+    throw new Error('Не удалось проверить данные рендера.');
+  }
+  if (isDesktopApp()) {
+    const receipt = await saveCompletedFile(job.jobId, filename, { sizeBytes, sha256 });
+    return receipt.saved
+      ? 'Копия сохранена и проверена по SHA-256. Файл «' + getReceiptDisplayName(receipt.filename, filename) + '».'
+      : 'Сохранение отменено.';
+  }
   const blob = await apiBlob(`/render-queue/jobs/${encodeURIComponent(job.jobId)}/file`);
+  if (blob.size !== sizeBytes) throw new Error('Размер MP4 не совпал с результатом рендера.');
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
+  const hash = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  if (hash !== sha256) throw new Error('Контрольная сумма MP4 не совпала. Повторите загрузку.');
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
-  anchor.download = job.result.filename;
-  anchor.click();
-  URL.revokeObjectURL(url);
+  anchor.download = filename;
+  try { anchor.click(); } finally { window.setTimeout(() => URL.revokeObjectURL(url), 10000); }
+  return 'MP4 проверен и передан браузеру. Проверьте загрузки.';
 }
 
 export interface TranscriptSegment {

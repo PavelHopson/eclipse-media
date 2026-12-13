@@ -1,6 +1,7 @@
 import { readFile, realpath, stat } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { dirname, resolve, sep } from 'node:path';
+import { dirname, parse, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const workspace = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -56,8 +57,28 @@ try {
   process.exit(5);
 }
 
+const env = { ...process.env };
+if (process.platform === 'win32' && ['render', 'check', 'validate'].includes(process.argv[2])) {
+  // The queue deliberately runs without the user's browser profile or full environment.
+  if (!env.HYPERFRAMES_BROWSER_PATH && env.SystemRoot) {
+    const drive = parse(env.SystemRoot).root;
+    const browser = [
+      'Program Files/Google/Chrome/Application/chrome.exe',
+      'Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+      'Program Files/Microsoft/Edge/Application/msedge.exe',
+    ].map((path) => resolve(drive, path)).find(existsSync);
+    if (browser) env.HYPERFRAMES_BROWSER_PATH = browser;
+  }
+  // HyperFrames 0.7.88's experimental drawElementImage fails on newer Chromium.
+  env.PRODUCER_EXPERIMENTAL_FAST_CAPTURE ??= 'false';
+  env.PRODUCER_FORCE_SCREENSHOT ??= 'true';
+}
+if (env.ECLIPSE_MEDIA_RENDER_QUEUE === '1') env.HYPERFRAMES_NO_TELEMETRY = '1';
+
 const child = spawn(process.execPath, [binPath, ...process.argv.slice(2)], {
   cwd: workspace,
+  env,
+  windowsHide: true,
   stdio: 'inherit',
   shell: false,
 });
